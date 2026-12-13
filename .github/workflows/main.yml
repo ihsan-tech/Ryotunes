@@ -1,0 +1,105 @@
+name: Build Orbit IPA
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-15
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+
+      - name: Extract project
+        run: unzip -o orbit-capacitor.zip -d orbit
+
+      - name: Find project folder
+        run: |
+          PROJECT=""
+          while IFS= read -r FILE; do
+            DIR="$(dirname "$FILE")"
+            if [ -f "$DIR/package.json" ]; then
+              PROJECT="$DIR"
+              break
+            fi
+          done < <(find orbit -type f -name 'capacitor.config.*' -not -path '*/node_modules/*' -not -path '*/__MACOSX/*')
+
+          if [ -z "$PROJECT" ]; then
+            echo "Capacitor project not found"
+            find orbit -name package.json
+            exit 1
+          fi
+
+          echo "PROJECT_DIR=$PROJECT" >> "$GITHUB_ENV"
+          echo "Project found: $PROJECT"
+
+      - name: Install dependencies
+        run: |
+          cd "$PROJECT_DIR"
+          npm install
+
+      - name: Build IPA
+        run: |
+          cd "$PROJECT_DIR"
+
+          if [ -f scripts/build-ios.sh ] && node -e 'process.exit(require("./package.json").scripts?.["build:ipa"] ? 0 : 1)'; then
+            sed -i '' 's/--packagemanager SPM//g' scripts/build-ios.sh
+            sed -i '' 's|-project ios/App/App.xcodeproj|-workspace ios/App/App.xcworkspace|g' scripts/build-ios.sh
+            sed -i '' 's|xcrun lipo -verify_arch arm64 "$APP/$EXE"|xcrun lipo "$APP/$EXE" -verify_arch arm64|' scripts/build-ios.sh
+
+            npm run build:ipa
+            cp dist/Orbit.ipa "$GITHUB_WORKSPACE/Orbit.ipa"
+          else
+            npm run build --if-present
+
+            if [ ! -d ios ]; then
+              npx cap add ios
+            fi
+
+            npx cap sync ios
+
+            if [ -f ios/App/Podfile ]; then
+              (cd ios/App && pod install)
+            fi
+
+            if [ -d ios/App/App.xcworkspace ]; then
+              TARGET=(-workspace ios/App/App.xcworkspace)
+            else
+              TARGET=(-project ios/App/App.xcodeproj)
+            fi
+
+            xcodebuild "${TARGET[@]}" \
+              -scheme App \
+              -configuration Release \
+              -sdk iphoneos \
+              -destination 'generic/platform=iOS' \
+              -derivedDataPath "$RUNNER_TEMP/orbit-build" \
+              CODE_SIGNING_ALLOWED=NO \
+              CODE_SIGNING_REQUIRED=NO \
+              build
+
+            APP=$(find "$RUNNER_TEMP/orbit-build/Build/Products/Release-iphoneos" -maxdepth 1 -name '*.app' -type d | head -n 1)
+
+            test -n "$APP"
+            mkdir -p "$RUNNER_TEMP/ipa/Payload"
+            cp -R "$APP" "$RUNNER_TEMP/ipa/Payload/"
+
+            cd "$RUNNER_TEMP/ipa"
+            zip -qr "$GITHUB_WORKSPACE/Orbit.ipa" Payload
+          fi
+
+      - name: Upload IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: Orbit-IPA
+          path: Orbit.ipa
+          if-no-files-found: error
